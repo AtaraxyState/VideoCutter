@@ -1,918 +1,768 @@
 #!/usr/bin/env python3
 """
-Video Cutter GUI - A simple graphical interface for cutting videos at timestamps
-Uses tkinter for the GUI and FFmpeg for video processing
+Video Cutter GUI - A modern graphical interface for cutting videos at timestamps
+Uses PyQt6 for the GUI and FFmpeg for video processing
 """
 
-import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, scrolledtext
-import threading
-import subprocess
 import sys
 import os
-from pathlib import Path
-from typing import List
+import threading
+import subprocess
 import queue
 import time
+from pathlib import Path
+from typing import List, Optional, Dict
+from datetime import datetime
+
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QComboBox, QListWidget,
+    QProgressBar, QTabWidget, QTextEdit, QTreeWidget, QTreeWidgetItem,
+    QFileDialog, QMessageBox, QStyle, QFrame, QSplitter
+)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QUrl
+from PyQt6.QtGui import QIcon, QFont, QPalette, QColor
 
 # Import the VideoCutter class from the original script
 from video_cutter import VideoCutter
 
+class VideoProcessingThread(QThread):
+    progress = pyqtSignal(str)
+    finished = pyqtSignal(list)
+    error = pyqtSignal(str)
 
-class VideoCutterGUI:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("Video Cutter")
-        self.root.geometry("700x600")
-        self.root.resizable(True, True)
+    def __init__(self, cutter, timestamps, output_prefix, scale_arg, output_dir):
+        super().__init__()
+        self.cutter = cutter
+        self.timestamps = timestamps
+        self.output_prefix = output_prefix
+        self.scale_arg = scale_arg
+        self.output_dir = output_dir
+        self.is_running = True
+
+    def run(self):
+        try:
+            output_files = self.cutter.cut_video_with_progress(
+                self.timestamps,
+                self.output_prefix,
+                self.scale_arg,
+                self.output_dir,
+                progress_callback=lambda msg: self.progress.emit(msg)
+            )
+            if self.is_running:
+                self.finished.emit(output_files)
+        except Exception as e:
+            self.error.emit(str(e))
+
+    def stop(self):
+        self.is_running = False
+
+class VideoCutterGUI(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Video Cutter")
+        self.setMinimumSize(800, 600)
         
         # Variables
-        self.input_file = tk.StringVar()
-        self.output_prefix = tk.StringVar(value="output")
-        # Default to user's Documents folder to avoid permission issues
-        default_dir = os.path.expanduser("~/Documents/VideoCuts")
-        self.output_dir = tk.StringVar(value=default_dir)
-        self.scale_option = tk.StringVar(value="No scaling")
+        self.input_file = ""
+        self.output_prefix = "output"
+        self.output_dir = os.path.expanduser("~/Documents/VideoCuts")
+        self.scale_option = "No scaling"
         self.timestamps = []
-        
-        # Queue for thread communication
-        self.progress_queue = queue.Queue()
+        self.processing_thread = None
         
         # Create GUI elements
-        self.create_widgets()
+        self.setup_ui()
         
         # Check for FFmpeg
         self.check_ffmpeg()
         
-        # Start checking progress queue
-        self.check_progress_queue()
-    
-    def create_widgets(self):
-        # Main frame
-        main_frame = ttk.Frame(self.root, padding="10")
-        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
-        
-        # Configure grid weights
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
-        main_frame.columnconfigure(1, weight=1)
-        
-        row = 0
+        # Apply modern style
+        self.apply_modern_style()
+
+    def setup_ui(self):
+        # Main widget and layout
+        main_widget = QWidget()
+        self.setCentralWidget(main_widget)
+        layout = QVBoxLayout(main_widget)
+        layout.setSpacing(10)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        # Input section
+        input_group = QFrame()
+        input_group.setFrameStyle(QFrame.Shape.StyledPanel)
+        input_layout = QVBoxLayout(input_group)
         
         # Input file selection
-        ttk.Label(main_frame, text="Input Video:").grid(row=row, column=0, sticky=tk.W, pady=5)
-        ttk.Entry(main_frame, textvariable=self.input_file, width=50).grid(row=row, column=1, sticky=(tk.W, tk.E), padx=(5, 5), pady=5)
-        ttk.Button(main_frame, text="Browse", command=self.browse_file).grid(row=row, column=2, padx=(5, 0), pady=5)
-        row += 1
+        input_file_layout = QHBoxLayout()
+        self.input_file_label = QLabel("Input Video:")
+        self.input_file_entry = QLineEdit()
+        self.input_file_entry.setPlaceholderText("Select a video file...")
+        self.browse_button = QPushButton("Browse")
+        self.browse_button.clicked.connect(self.browse_file)
+        input_file_layout.addWidget(self.input_file_label)
+        input_file_layout.addWidget(self.input_file_entry)
+        input_file_layout.addWidget(self.browse_button)
+        input_layout.addLayout(input_file_layout)
+
+        # Output settings
+        output_settings_layout = QHBoxLayout()
         
         # Output prefix
-        ttk.Label(main_frame, text="Output Prefix:").grid(row=row, column=0, sticky=tk.W, pady=5)
-        ttk.Entry(main_frame, textvariable=self.output_prefix, width=20).grid(row=row, column=1, sticky=tk.W, padx=(5, 0), pady=5)
-        row += 1
+        prefix_layout = QVBoxLayout()
+        prefix_layout.addWidget(QLabel("Output Prefix:"))
+        self.prefix_entry = QLineEdit(self.output_prefix)
+        prefix_layout.addWidget(self.prefix_entry)
+        output_settings_layout.addLayout(prefix_layout)
         
         # Output directory
-        ttk.Label(main_frame, text="Output Directory:").grid(row=row, column=0, sticky=tk.W, pady=5)
-        dir_frame = ttk.Frame(main_frame)
-        dir_frame.grid(row=row, column=1, columnspan=2, sticky=(tk.W, tk.E), padx=(5, 0), pady=5)
-        dir_frame.columnconfigure(0, weight=1)
+        dir_layout = QVBoxLayout()
+        dir_layout.addWidget(QLabel("Output Directory:"))
+        dir_input_layout = QHBoxLayout()
+        self.dir_entry = QLineEdit(self.output_dir)
+        self.dir_browse_button = QPushButton("Browse")
+        self.dir_browse_button.clicked.connect(self.browse_output_dir)
+        dir_input_layout.addWidget(self.dir_entry)
+        dir_input_layout.addWidget(self.dir_browse_button)
+        dir_layout.addLayout(dir_input_layout)
+        output_settings_layout.addLayout(dir_layout)
         
-        ttk.Entry(dir_frame, textvariable=self.output_dir, width=40).grid(row=0, column=0, sticky=(tk.W, tk.E), padx=(0, 5))
-        ttk.Button(dir_frame, text="Browse", command=self.browse_output_dir).grid(row=0, column=1)
-        ttk.Label(dir_frame, text="(Leave empty for current directory)", font=("Arial", 8)).grid(row=1, column=0, columnspan=2, sticky=tk.W)
-        row += 1
-        
+        input_layout.addLayout(output_settings_layout)
+
         # Scale options
-        ttk.Label(main_frame, text="Scale:").grid(row=row, column=0, sticky=tk.W, pady=5)
-        scale_frame = ttk.Frame(main_frame)
-        scale_frame.grid(row=row, column=1, sticky=(tk.W, tk.E), padx=(5, 0), pady=5)
+        scale_layout = QHBoxLayout()
+        scale_layout.addWidget(QLabel("Scale:"))
+        self.scale_combo = QComboBox()
+        self.scale_combo.addItems(["No scaling", "720p", "480p", "360p", "240p", "Custom"])
+        self.scale_combo.currentTextChanged.connect(self.on_scale_change)
+        scale_layout.addWidget(self.scale_combo)
         
-        scale_options = ["No scaling", "720p", "480p", "360p", "240p", "Custom"]
-        scale_combo = ttk.Combobox(scale_frame, textvariable=self.scale_option, values=scale_options, state="readonly", width=15)
-        scale_combo.grid(row=0, column=0, sticky=tk.W)
+        self.custom_scale_entry = QLineEdit("1280:720:1.5M")
+        self.custom_scale_entry.setEnabled(False)
+        scale_layout.addWidget(self.custom_scale_entry)
         
-        self.custom_scale = tk.StringVar(value="1280:720:1.5M")
-        self.custom_entry = ttk.Entry(scale_frame, textvariable=self.custom_scale, width=20, state="disabled")
-        self.custom_entry.grid(row=0, column=1, padx=(10, 0))
-        
-        scale_combo.bind('<<ComboboxSelected>>', self.on_scale_change)
-        row += 1
-        
+        input_layout.addLayout(scale_layout)
+        layout.addWidget(input_group)
+
         # Timestamps section
-        ttk.Label(main_frame, text="Timestamps:").grid(row=row, column=0, sticky=(tk.W, tk.N), pady=5)
-        
-        # Timestamps frame
-        timestamps_frame = ttk.Frame(main_frame)
-        timestamps_frame.grid(row=row, column=1, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), padx=(5, 0), pady=5)
-        timestamps_frame.columnconfigure(0, weight=1)
-        timestamps_frame.rowconfigure(1, weight=1)
+        timestamps_group = QFrame()
+        timestamps_group.setFrameStyle(QFrame.Shape.StyledPanel)
+        timestamps_layout = QVBoxLayout(timestamps_group)
         
         # Add timestamp controls
-        add_frame = ttk.Frame(timestamps_frame)
-        add_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=(0, 5))
-        add_frame.columnconfigure(0, weight=1)
+        add_timestamp_layout = QHBoxLayout()
+        self.timestamp_entry = QLineEdit()
+        self.timestamp_entry.setPlaceholderText("Enter timestamp (HH:MM:SS, MM:SS, or SS)")
+        self.add_timestamp_button = QPushButton("Add")
+        self.add_timestamp_button.clicked.connect(self.add_timestamp)
+        add_timestamp_layout.addWidget(self.timestamp_entry)
+        add_timestamp_layout.addWidget(self.add_timestamp_button)
+        timestamps_layout.addLayout(add_timestamp_layout)
         
-        self.timestamp_entry = tk.StringVar()
-        ttk.Entry(add_frame, textvariable=self.timestamp_entry, width=15).grid(row=0, column=0, sticky=tk.W)
-        ttk.Button(add_frame, text="Add", command=self.add_timestamp).grid(row=0, column=1, padx=(5, 0))
-        ttk.Label(add_frame, text="(Format: HH:MM:SS, MM:SS, or SS)", font=("Arial", 8)).grid(row=1, column=0, columnspan=2, sticky=tk.W)
+        # Timestamps list
+        self.timestamps_list = QListWidget()
+        self.timestamps_list.setAlternatingRowColors(True)
+        timestamps_layout.addWidget(self.timestamps_list)
         
-        # Timestamps listbox
-        list_frame = ttk.Frame(timestamps_frame)
-        list_frame.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S), pady=(5, 0))
-        list_frame.columnconfigure(0, weight=1)
-        list_frame.rowconfigure(0, weight=1)
+        # Remove timestamp button
+        self.remove_timestamp_button = QPushButton("Remove Selected")
+        self.remove_timestamp_button.clicked.connect(self.remove_timestamp)
+        timestamps_layout.addWidget(self.remove_timestamp_button)
         
-        self.timestamps_listbox = tk.Listbox(list_frame, height=6)
-        self.timestamps_listbox.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        layout.addWidget(timestamps_group)
+
+        # Action buttons
+        buttons_layout = QHBoxLayout()
+        self.preview_button = QPushButton("📋 Preview")
+        self.preview_button.clicked.connect(self.show_preview)
+        self.cut_button = QPushButton("Cut Video")
+        self.cut_button.clicked.connect(self.start_cutting)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.clicked.connect(self.stop_cutting)
+        self.stop_button.setEnabled(False)
         
-        # Scrollbar for listbox
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.timestamps_listbox.yview)
-        scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
-        self.timestamps_listbox.configure(yscrollcommand=scrollbar.set)
-        
-        # Remove button
-        ttk.Button(list_frame, text="Remove Selected", command=self.remove_timestamp).grid(row=1, column=0, pady=(5, 0))
-        
-        row += 1
-        
-        # Buttons frame
-        buttons_frame = ttk.Frame(main_frame)
-        buttons_frame.grid(row=row, column=0, columnspan=3, pady=20)
-        
-        self.preview_button = ttk.Button(buttons_frame, text="📋 Preview", command=self.show_preview)
-        self.preview_button.pack(side=tk.LEFT, padx=(0, 10))
-        
-        self.cut_button = ttk.Button(buttons_frame, text="Cut Video", command=self.start_cutting, style="Accent.TButton")
-        self.cut_button.pack(side=tk.LEFT, padx=(0, 10))
-        
-        self.stop_button = ttk.Button(buttons_frame, text="Stop", command=self.stop_cutting, state="disabled")
-        self.stop_button.pack(side=tk.LEFT)
-        
-        row += 1
-        
+        buttons_layout.addWidget(self.preview_button)
+        buttons_layout.addWidget(self.cut_button)
+        buttons_layout.addWidget(self.stop_button)
+        layout.addLayout(buttons_layout)
+
         # Progress bar
-        self.progress = ttk.Progressbar(main_frame, mode='indeterminate')
-        self.progress.grid(row=row, column=0, columnspan=3, sticky=(tk.W, tk.E), pady=10)
-        row += 1
-        
-        # Output section with tabs
-        ttk.Label(main_frame, text="Output:").grid(row=row, column=0, sticky=(tk.W, tk.N), pady=5)
-        
-        output_frame = ttk.Frame(main_frame)
-        output_frame.grid(row=row, column=1, columnspan=2, sticky=(tk.W, tk.E, tk.N, tk.S), padx=(5, 0), pady=5)
-        output_frame.columnconfigure(0, weight=1)
-        output_frame.rowconfigure(0, weight=1)
-        
-        # Create notebook for tabs
-        self.output_notebook = ttk.Notebook(output_frame)
-        self.output_notebook.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        # Output tabs
+        self.output_tabs = QTabWidget()
         
         # Log tab
-        log_frame = ttk.Frame(self.output_notebook)
-        self.output_notebook.add(log_frame, text="Process Log")
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(0, weight=1)
-        
-        self.output_text = scrolledtext.ScrolledText(log_frame, height=8, width=60)
-        self.output_text.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.output_tabs.addTab(self.log_text, "Process Log")
         
         # Results tab
-        results_frame = ttk.Frame(self.output_notebook)
-        self.output_notebook.add(results_frame, text="Results")
-        results_frame.columnconfigure(0, weight=1)
-        results_frame.rowconfigure(0, weight=1)
+        results_widget = QWidget()
+        results_layout = QVBoxLayout(results_widget)
         
-        # Results treeview
-        columns = ("File", "Size", "Location")
-        self.results_tree = ttk.Treeview(results_frame, columns=columns, show="headings", height=8)
-        self.results_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        self.results_tree = QTreeWidget()
+        self.results_tree.setHeaderLabels(["File", "Size", "Location"])
+        self.results_tree.setAlternatingRowColors(True)
+        results_layout.addWidget(self.results_tree)
         
-        # Configure columns
-        self.results_tree.heading("File", text="Filename")
-        self.results_tree.heading("Size", text="Size (MB)")
-        self.results_tree.heading("Location", text="Full Path")
+        results_buttons = QHBoxLayout()
+        self.open_folder_button = QPushButton("Open Folder")
+        self.open_folder_button.clicked.connect(self.open_output_folder)
+        self.play_button = QPushButton("Play Selected")
+        self.play_button.clicked.connect(self.play_selected_video)
+        results_buttons.addWidget(self.open_folder_button)
+        results_buttons.addWidget(self.play_button)
+        results_layout.addLayout(results_buttons)
         
-        self.results_tree.column("File", width=200)
-        self.results_tree.column("Size", width=100)
-        self.results_tree.column("Location", width=300)
+        self.output_tabs.addTab(results_widget, "Results")
+        layout.addWidget(self.output_tabs)
+
+        # Connect signals
+        self.timestamp_entry.returnPressed.connect(self.add_timestamp)
+
+    def apply_modern_style(self):
+        # Set modern font
+        font = QFont("Segoe UI", 10)
+        QApplication.setFont(font)
         
-        # Results scrollbar
-        results_scrollbar = ttk.Scrollbar(results_frame, orient="vertical", command=self.results_tree.yview)
-        results_scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
-        self.results_tree.configure(yscrollcommand=results_scrollbar.set)
+        # Set modern palette
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(53, 53, 53))
+        palette.setColor(QPalette.ColorRole.WindowText, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.Base, QColor(25, 25, 25))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(53, 53, 53))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.ToolTipText, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.Text, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.Button, QColor(53, 53, 53))
+        palette.setColor(QPalette.ColorRole.ButtonText, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.BrightText, Qt.GlobalColor.red)
+        palette.setColor(QPalette.ColorRole.Link, QColor(42, 130, 218))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(42, 130, 218))
+        palette.setColor(QPalette.ColorRole.HighlightedText, Qt.GlobalColor.black)
         
-        # Results buttons
-        results_buttons = ttk.Frame(results_frame)
-        results_buttons.grid(row=1, column=0, columnspan=2, pady=(5, 0))
+        QApplication.setPalette(palette)
         
-        ttk.Button(results_buttons, text="Open Folder", command=self.open_output_folder).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Button(results_buttons, text="Play Selected", command=self.play_selected_video).pack(side=tk.LEFT)
-        
-        # Configure grid weights for resizing
-        main_frame.rowconfigure(row-1, weight=1)  # Timestamps section
-        main_frame.rowconfigure(row, weight=1)    # Output section
-        
-        # Bind Enter key to add timestamp
-        self.root.bind('<Return>', lambda e: self.add_timestamp())
-    
+        # Set modern style
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #353535;
+            }
+            QFrame {
+                background-color: #2d2d2d;
+                border-radius: 5px;
+                padding: 10px;
+            }
+            QPushButton {
+                background-color: #2a82da;
+                color: white;
+                border: none;
+                padding: 8px 16px;
+                border-radius: 4px;
+            }
+            QPushButton:hover {
+                background-color: #3292ea;
+            }
+            QPushButton:disabled {
+                background-color: #666666;
+            }
+            QLineEdit, QComboBox {
+                background-color: #1a1a1a;
+                color: white;
+                border: 1px solid #3a3a3a;
+                border-radius: 4px;
+                padding: 5px;
+            }
+            QListWidget, QTreeWidget {
+                background-color: #1a1a1a;
+                color: white;
+                border: 1px solid #3a3a3a;
+                border-radius: 4px;
+            }
+            QProgressBar {
+                border: 1px solid #3a3a3a;
+                border-radius: 4px;
+                text-align: center;
+                background-color: #1a1a1a;
+            }
+            QProgressBar::chunk {
+                background-color: #2a82da;
+            }
+            QTabWidget::pane {
+                border: 1px solid #3a3a3a;
+                border-radius: 4px;
+                background-color: #2d2d2d;
+            }
+            QTabBar::tab {
+                background-color: #353535;
+                color: white;
+                padding: 8px 16px;
+                border: 1px solid #3a3a3a;
+                border-bottom: none;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
+            }
+            QTabBar::tab:selected {
+                background-color: #2d2d2d;
+            }
+            QTextEdit {
+                background-color: #1a1a1a;
+                color: white;
+                border: 1px solid #3a3a3a;
+                border-radius: 4px;
+            }
+        """)
+
     def show_preview(self):
         """Show a preview window with segments that will be created."""
         # Validate inputs first
-        if not self.input_file.get():
-            messagebox.showerror("Error", "Please select an input video file.")
+        if not self.input_file_entry.text():
+            QMessageBox.critical(self, "Error", "Please select an input video file.")
             return
         
         if not self.timestamps:
-            messagebox.showerror("Error", "Please add at least one timestamp.")
+            QMessageBox.critical(self, "Error", "Please add at least one timestamp.")
             return
         
-        if not os.path.exists(self.input_file.get()):
-            messagebox.showerror("Error", "Input video file not found.")
+        if not os.path.exists(self.input_file_entry.text()):
+            QMessageBox.critical(self, "Error", "Input video file not found.")
             return
         
         # Get video info
         video_info = self.get_video_info()
         if not video_info:
-            messagebox.showerror("Error", "Could not read video information.")
+            QMessageBox.critical(self, "Error", "Could not read video information.")
             return
+        
+        # Determine target resolution
+        scale_option = self.scale_combo.currentText()
+        target_res = None
+        if scale_option == "Custom":
+            custom = self.custom_scale_entry.text().split(":")
+            if len(custom) >= 2:
+                target_res = f"{custom[0]}x{custom[1]}"
+        elif scale_option in ["720p", "480p", "360p", "240p"]:
+            preset_map = {
+                "720p": "1280x720",
+                "480p": "854x480",
+                "360p": "640x360",
+                "240p": "426x240"
+            }
+            target_res = preset_map[scale_option]
+        else:
+            target_res = f"{video_info['width']}x{video_info['height']}"
         
         # Create preview window
-        preview_window = tk.Toplevel(self.root)
-        preview_window.title("Preview - Video Segments")
-        preview_window.geometry("800x600")
-        preview_window.resizable(True, True)
+        preview_window = QMainWindow(self)
+        preview_window.setWindowTitle("Preview - Video Segments")
+        preview_window.setMinimumSize(900, 700)
         
-        # Main frame
-        main_frame = ttk.Frame(preview_window, padding="10")
-        main_frame.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
-        preview_window.columnconfigure(0, weight=1)
-        preview_window.rowconfigure(0, weight=1)
-        main_frame.columnconfigure(0, weight=1)
-        main_frame.rowconfigure(1, weight=1)
+        # Main widget
+        main_widget = QWidget()
+        preview_window.setCentralWidget(main_widget)
+        layout = QVBoxLayout(main_widget)
         
-        # Header info
-        header_frame = ttk.Frame(main_frame)
-        header_frame.grid(row=0, column=0, sticky=(tk.W, tk.E), pady=(0, 10))
-        header_frame.columnconfigure(1, weight=1)
+        # Video info
+        info_group = QFrame()
+        info_layout = QVBoxLayout(info_group)
+        info_layout.addWidget(QLabel(f"File: {os.path.basename(self.input_file_entry.text())}"))
+        info_layout.addWidget(QLabel(f"Duration: {video_info['duration']}"))
+        info_layout.addWidget(QLabel(f"Original Resolution: {video_info['width']}x{video_info['height']}"))
+        info_layout.addWidget(QLabel(f"Target Resolution: {target_res}"))
+        layout.addWidget(info_group)
         
-        ttk.Label(header_frame, text="📹 Video File:", font=("Arial", 10, "bold")).grid(row=0, column=0, sticky=tk.W)
-        ttk.Label(header_frame, text=os.path.basename(self.input_file.get())).grid(row=0, column=1, sticky=tk.W, padx=(5, 0))
+        # --- Video Player ---
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+            from PyQt6.QtMultimediaWidgets import QVideoWidget
+        except ImportError:
+            QMessageBox.critical(self, "Error", "PyQt6 multimedia modules not installed. Please install PyQt6[full] or PyQt6.QtMultimedia.")
+            return
         
-        ttk.Label(header_frame, text="⏱️ Duration:", font=("Arial", 10, "bold")).grid(row=1, column=0, sticky=tk.W)
-        ttk.Label(header_frame, text=video_info['duration']).grid(row=1, column=1, sticky=tk.W, padx=(5, 0))
+        player_group = QFrame()
+        player_layout = QVBoxLayout(player_group)
+        video_widget = QVideoWidget()
+        player_layout.addWidget(video_widget)
+        layout.addWidget(player_group)
         
-        ttk.Label(header_frame, text="📐 Resolution:", font=("Arial", 10, "bold")).grid(row=2, column=0, sticky=tk.W)
-        ttk.Label(header_frame, text=f"{video_info['width']}x{video_info['height']}").grid(row=2, column=1, sticky=tk.W, padx=(5, 0))
+        media_player = QMediaPlayer()
+        audio_output = QAudioOutput()
+        media_player.setAudioOutput(audio_output)
+        media_player.setVideoOutput(video_widget)
+        media_player.setSource(QUrl.fromLocalFile(self.input_file_entry.text()))
         
-        # Scale info
-        scale_text = self.scale_option.get()
-        if scale_text == "Custom":
-            scale_text = f"Custom ({self.custom_scale.get()})"
-        ttk.Label(header_frame, text="🔧 Scale:", font=("Arial", 10, "bold")).grid(row=3, column=0, sticky=tk.W)
-        ttk.Label(header_frame, text=scale_text).grid(row=3, column=1, sticky=tk.W, padx=(5, 0))
+        # --- Segments tree ---
+        segments_group = QFrame()
+        segments_layout = QVBoxLayout(segments_group)
+        segments_layout.addWidget(QLabel("Segments to be created:"))
         
-        # Segments preview
-        segments_frame = ttk.LabelFrame(main_frame, text="📋 Segments Preview", padding="10")
-        segments_frame.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
-        segments_frame.columnconfigure(0, weight=1)
-        segments_frame.rowconfigure(0, weight=1)
+        self.segments_tree = QTreeWidget()
+        self.segments_tree.setHeaderLabels(["Start", "End", "Duration", "Output File"])
+        self.segments_tree.setAlternatingRowColors(True)
+        segments_layout.addWidget(self.segments_tree)
+        layout.addWidget(segments_group)
         
-        # Create treeview for segments
-        columns = ("Segment", "Start", "End", "Duration", "Output Filename")
-        segments_tree = ttk.Treeview(segments_frame, columns=columns, show="headings")
-        segments_tree.grid(row=0, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        # Populate segments
+        self.populate_segments_preview(self.segments_tree, video_info)
         
-        # Configure columns
-        segments_tree.heading("Segment", text="Segment #")
-        segments_tree.heading("Start", text="Start Time")
-        segments_tree.heading("End", text="End Time")
-        segments_tree.heading("Duration", text="Duration")
-        segments_tree.heading("Output Filename", text="Output Filename")
+        # --- Segment controls ---
+        segment_controls = QHBoxLayout()
+        seek_btn = QPushButton("Seek to Start")
+        play_btn = QPushButton("Play Segment")
+        segment_controls.addWidget(seek_btn)
+        segment_controls.addWidget(play_btn)
+        segments_layout.addLayout(segment_controls)
         
-        segments_tree.column("Segment", width=80)
-        segments_tree.column("Start", width=100)
-        segments_tree.column("End", width=100)
-        segments_tree.column("Duration", width=100)
-        segments_tree.column("Output Filename", width=300)
+        # --- Segment selection logic ---
+        def get_selected_segment():
+            items = self.segments_tree.selectedItems()
+            if not items:
+                return None
+            item = items[0]
+            try:
+                start = self.parse_time_str(item.text(0))
+                end = self.parse_time_str(item.text(1))
+                return start, end
+            except Exception:
+                return None
         
-        # Scrollbar for segments tree
-        segments_scrollbar = ttk.Scrollbar(segments_frame, orient="vertical", command=segments_tree.yview)
-        segments_scrollbar.grid(row=0, column=1, sticky=(tk.N, tk.S))
-        segments_tree.configure(yscrollcommand=segments_scrollbar.set)
+        def seek_to_start():
+            seg = get_selected_segment()
+            if seg:
+                start, _ = seg
+                media_player.setPosition(int(start * 1000))
         
-        # Calculate and display segments
-        self.populate_segments_preview(segments_tree, video_info)
+        def play_segment():
+            seg = get_selected_segment()
+            if seg:
+                start, end = seg
+                media_player.setPosition(int(start * 1000))
+                media_player.play()
+                # Stop at segment end
+                def stop_at_end():
+                    if media_player.position() >= int(end * 1000):
+                        media_player.pause()
+                    else:
+                        QTimer.singleShot(100, stop_at_end)
+                stop_at_end()
         
-        # Buttons frame
-        buttons_frame = ttk.Frame(main_frame)
-        buttons_frame.grid(row=2, column=0, pady=(10, 0))
+        seek_btn.clicked.connect(seek_to_start)
+        play_btn.clicked.connect(play_segment)
         
-        ttk.Button(buttons_frame, text="✅ Looks Good - Start Cutting", 
-                  command=lambda: [preview_window.destroy(), self.start_cutting()]).pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Button(buttons_frame, text="❌ Cancel", 
-                  command=preview_window.destroy).pack(side=tk.LEFT)
-    
-    def get_video_info(self):
-        """Get video duration and other info using FFprobe."""
+        preview_window.show()
+
+    def parse_time_str(self, s):
+        parts = s.split(":")
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        elif len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        else:
+            return float(s)
+
+    def get_video_info(self) -> Optional[Dict]:
+        """Get video information using FFmpeg."""
         try:
             cmd = [
-                'ffprobe',
-                '-v', 'quiet',
-                '-print_format', 'json',
-                '-show_format',
-                '-show_streams',
-                self.input_file.get()
+                "ffprobe",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height,duration",
+                "-of", "json",
+                self.input_file_entry.text()
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            import json
-            data = json.loads(result.stdout)
-            
-            # Find video stream
-            video_stream = None
-            for stream in data['streams']:
-                if stream['codec_type'] == 'video':
-                    video_stream = stream
-                    break
-            
-            if not video_stream:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
                 return None
-            
-            # Get duration
-            duration_seconds = None
-            if 'duration' in data['format']:
-                duration_seconds = float(data['format']['duration'])
-            elif 'duration' in video_stream:
-                duration_seconds = float(video_stream['duration'])
-            
-            if duration_seconds:
-                hours = int(duration_seconds // 3600)
-                minutes = int((duration_seconds % 3600) // 60)
-                seconds = int(duration_seconds % 60)
-                duration_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-            else:
-                duration_str = "Unknown"
+                
+            import json
+            info = json.loads(result.stdout)
+            stream = info['streams'][0]
             
             return {
-                'duration': duration_str,
-                'duration_seconds': duration_seconds or 0,
-                'width': video_stream.get('width', 'Unknown'),
-                'height': video_stream.get('height', 'Unknown'),
-                'fps': video_stream.get('r_frame_rate', 'Unknown')
+                'width': stream['width'],
+                'height': stream['height'],
+                'duration': float(stream['duration'])
             }
-            
-        except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError):
+        except Exception as e:
+            self.log_message(f"Error getting video info: {str(e)}")
             return None
-    
-    def populate_segments_preview(self, tree, video_info):
-        """Populate the segments preview tree."""
-        # Parse and sort timestamps (same logic as VideoCutter)
-        parsed_timestamps = []
-        for ts in self.timestamps:
-            parsed_timestamps.append(VideoCutter.parse_timestamp(ts))
+
+    def populate_segments_preview(self, tree: QTreeWidget, video_info: Dict):
+        """Populate the segments preview tree with calculated segments."""
+        tree.clear()
         
-        parsed_timestamps.sort()
-        if parsed_timestamps[0] != "00:00:00":
-            parsed_timestamps.insert(0, "00:00:00")
+        # Sort timestamps and ensure 0.0 is present
+        sorted_timestamps = sorted(self.timestamps)
+        if not sorted_timestamps or sorted_timestamps[0] > 0.0:
+            sorted_timestamps = [0.0] + sorted_timestamps
         
-        # Get output settings
-        prefix = self.output_prefix.get()
-        output_dir = self.output_dir.get().strip()
-        video_extension = Path(self.input_file.get()).suffix[1:]
-        
-        # Calculate total duration that will be processed
-        total_duration_seconds = 0
-        
-        for i in range(len(parsed_timestamps)):
-            start_time = parsed_timestamps[i]
-            
-            # Determine end time
-            if i + 1 < len(parsed_timestamps):
-                end_time = parsed_timestamps[i + 1]
-            else:
-                if video_info['duration_seconds'] > 0:
-                    end_seconds = video_info['duration_seconds']
-                    hours = int(end_seconds // 3600)
-                    minutes = int((end_seconds % 3600) // 60)
-                    seconds = int(end_seconds % 60)
-                    end_time = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-                else:
-                    end_time = "End of video"
+        # Add segments
+        for i in range(len(sorted_timestamps)):
+            start = sorted_timestamps[i]
+            end = sorted_timestamps[i + 1] if i + 1 < len(sorted_timestamps) else video_info['duration']
             
             # Calculate duration
-            if end_time != "End of video":
-                start_seconds = self.timestamp_to_seconds(start_time)
-                end_seconds = self.timestamp_to_seconds(end_time)
-                duration_seconds = end_seconds - start_seconds
-                total_duration_seconds += duration_seconds
-                
-                duration_hours = int(duration_seconds // 3600)
-                duration_minutes = int((duration_seconds % 3600) // 60)
-                duration_secs = int(duration_seconds % 60)
-                duration_str = f"{duration_hours:02d}:{duration_minutes:02d}:{duration_secs:02d}"
-            else:
-                duration_str = "Until end"
+            duration = end - start
             
-            # Generate filename
-            base_filename = f"{prefix}_segment_{i+1}.{video_extension}"
-            if output_dir:
-                full_filename = os.path.join(output_dir, base_filename)
-            else:
-                full_filename = base_filename
+            # Format timestamps
+            start_str = self.format_timestamp(start)
+            end_str = self.format_timestamp(end)
+            duration_str = self.format_timestamp(duration)
+            
+            # Create output filename
+            output_file = f"{self.prefix_entry.text()}_{i+1}.mp4"
             
             # Add to tree
-            tree.insert("", "end", values=(
-                f"#{i+1}",
-                start_time,
-                end_time,
-                duration_str,
-                full_filename
-            ))
+            item = QTreeWidgetItem([start_str, end_str, duration_str, output_file])
+            tree.addTopLevelItem(item)
         
-        # Add summary info
-        if total_duration_seconds > 0:
-            summary_hours = int(total_duration_seconds // 3600)
-            summary_minutes = int((total_duration_seconds % 3600) // 60)
-            summary_secs = int(total_duration_seconds % 60)
-            summary_duration = f"{summary_hours:02d}:{summary_minutes:02d}:{summary_secs:02d}"
-            
-            tree.insert("", "end", values=("", "", "", "", ""))  # Empty row
-            tree.insert("", "end", values=(
-                "TOTAL",
-                f"{len(parsed_timestamps)} segments",
-                "",
-                summary_duration,
-                f"Estimated processing time: {'Long' if self.scale_option.get() != 'No scaling' else 'Fast'}"
-            ), tags=("summary",))
-            
-            # Style the summary row
-            tree.tag_configure("summary", background="lightblue", font=("Arial", 9, "bold"))
-    
-    def timestamp_to_seconds(self, timestamp):
-        """Convert timestamp string to seconds."""
-        parts = timestamp.split(':')
-        hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
-        return hours * 3600 + minutes * 60 + seconds
-    
+        # Resize columns
+        for i in range(4):
+            tree.resizeColumnToContents(i)
+
+    def format_timestamp(self, seconds: float) -> str:
+        """Format seconds into HH:MM:SS.mmm format."""
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        seconds = seconds % 60
+        return f"{hours:02d}:{minutes:02d}:{seconds:06.3f}"
+
     def check_ffmpeg(self):
-        """Check if FFmpeg is available."""
+        """Check if FFmpeg is installed."""
         try:
-            subprocess.run(['ffmpeg', '-version'], capture_output=True, check=True)
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            messagebox.showerror(
-                "FFmpeg Not Found", 
-                "FFmpeg is not installed or not found in PATH.\n\n"
-                "Please install FFmpeg from https://ffmpeg.org/ and add it to your system PATH."
-            )
-    
+            subprocess.run(["ffmpeg", "-version"], capture_output=True)
+            self.log_message("FFmpeg found and ready to use.")
+        except FileNotFoundError:
+            QMessageBox.critical(self, "Error", "FFmpeg not found. Please install FFmpeg and try again.")
+            sys.exit(1)
+
     def browse_file(self):
         """Open file dialog to select input video."""
-        filename = filedialog.askopenfilename(
-            title="Select Video File",
-            filetypes=[
-                ("Video files", "*.mp4 *.avi *.mov *.mkv *.wmv *.flv *.webm"),
-                ("All files", "*.*")
-            ]
+        file_name, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Video File",
+            "",
+            "Video Files (*.mp4 *.avi *.mkv *.mov *.wmv);;All Files (*.*)"
         )
-        if filename:
-            self.input_file.set(filename)
-    
+        if file_name:
+            self.input_file_entry.setText(file_name)
+            self.log_message(f"Selected input file: {file_name}")
+
     def browse_output_dir(self):
         """Open directory dialog to select output directory."""
-        directory = filedialog.askdirectory(
-            title="Select Output Directory"
+        dir_name = QFileDialog.getExistingDirectory(
+            self,
+            "Select Output Directory",
+            self.output_dir
         )
-        if directory:
-            self.output_dir.set(directory)
-    
-    def on_scale_change(self, event=None):
+        if dir_name:
+            self.dir_entry.setText(dir_name)
+            self.log_message(f"Selected output directory: {dir_name}")
+
+    def on_scale_change(self, option: str):
         """Handle scale option change."""
-        if self.scale_option.get() == "Custom":
-            self.custom_entry.config(state="normal")
+        presets = {
+            "720p": "1280:720:2M",
+            "480p": "854:480:1M",
+            "360p": "640:360:500K",
+            "240p": "426:240:250K"
+        }
+        if option == "Custom":
+            self.custom_scale_entry.setEnabled(True)
+        elif option in presets:
+            self.custom_scale_entry.setText(presets[option])
+            self.custom_scale_entry.setEnabled(False)
         else:
-            self.custom_entry.config(state="disabled")
-    
+            self.custom_scale_entry.setText("")
+            self.custom_scale_entry.setEnabled(False)
+
     def add_timestamp(self):
-        """Add timestamp to the list."""
-        timestamp = self.timestamp_entry.get().strip()
+        """Add a timestamp to the list."""
+        timestamp = self.timestamp_entry.text().strip()
         if not timestamp:
             return
-        
-        try:
-            # Validate timestamp format using VideoCutter's static method
-            parsed = VideoCutter.parse_timestamp(timestamp)
             
-            if timestamp not in self.timestamps:
-                self.timestamps.append(timestamp)
-                self.timestamps_listbox.insert(tk.END, timestamp)
-                self.timestamp_entry.set("")
-            else:
-                messagebox.showwarning("Duplicate", "Timestamp already exists!")
-                
-        except ValueError as e:
-            messagebox.showerror("Invalid Timestamp", str(e))
-    
+        try:
+            seconds = self.timestamp_to_seconds(timestamp)
+            if seconds is not None:
+                self.timestamps.append(seconds)
+                self.timestamps_list.addItem(timestamp)
+                self.timestamp_entry.clear()
+                self.log_message(f"Added timestamp: {timestamp}")
+        except ValueError:
+            QMessageBox.warning(self, "Invalid Timestamp", "Please enter a valid timestamp in HH:MM:SS, MM:SS, or SS format.")
+
     def remove_timestamp(self):
         """Remove selected timestamp from the list."""
-        selection = self.timestamps_listbox.curselection()
-        if selection:
-            index = selection[0]
-            self.timestamps_listbox.delete(index)
-            del self.timestamps[index]
-    
-    def log_message(self, message):
-        """Add message to output log."""
-        self.output_text.insert(tk.END, message + "\n")
-        self.output_text.see(tk.END)
-        self.root.update_idletasks()
-    
+        current_row = self.timestamps_list.currentRow()
+        if current_row >= 0:
+            self.timestamps.pop(current_row)
+            self.timestamps_list.takeItem(current_row)
+            self.log_message("Removed timestamp")
+
+    def timestamp_to_seconds(self, timestamp: str) -> Optional[float]:
+        """Convert timestamp string to seconds."""
+        try:
+            parts = timestamp.split(':')
+            if len(parts) == 3:  # HH:MM:SS
+                return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+            elif len(parts) == 2:  # MM:SS
+                return float(parts[0]) * 60 + float(parts[1])
+            else:  # SS
+                return float(timestamp)
+        except ValueError:
+            return None
+
+    def log_message(self, message: str):
+        """Add a message to the log."""
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self.log_text.append(f"[{timestamp}] {message}")
+
     def start_cutting(self):
-        """Start the video cutting process in a separate thread."""
-        # Validate inputs
-        if not self.input_file.get():
-            messagebox.showerror("Error", "Please select an input video file.")
+        """Start the video cutting process."""
+        if not self.input_file_entry.text():
+            QMessageBox.critical(self, "Error", "Please select an input video file.")
             return
-        
+            
         if not self.timestamps:
-            messagebox.showerror("Error", "Please add at least one timestamp.")
+            QMessageBox.critical(self, "Error", "Please add at least one timestamp.")
             return
-        
-        if not os.path.exists(self.input_file.get()):
-            messagebox.showerror("Error", "Input video file not found.")
-            return
-        
-        # Disable controls
-        self.cut_button.config(state="disabled")
-        self.stop_button.config(state="normal")
-        self.progress.start()
-        
-        # Clear output
-        self.output_text.delete(1.0, tk.END)
-        
-        # Start cutting in separate thread
-        self.cutting_thread = threading.Thread(target=self.cut_video_thread)
-        self.cutting_thread.daemon = True
-        self.cutting_thread.start()
-    
-    def cut_video_thread(self):
-        """Video cutting process running in separate thread."""
-        try:
-            # Prepare scale argument
-            scale_arg = None
-            if self.scale_option.get() != "No scaling":
-                if self.scale_option.get() == "Custom":
-                    scale_arg = self.custom_scale.get()
-                else:
-                    scale_arg = self.scale_option.get()
             
-            # Prepare output directory
-            output_dir = self.output_dir.get().strip() if self.output_dir.get().strip() else None
-            
-            # Create VideoCutter instance
-            cutter = VideoCutter(self.input_file.get())
-            
-            # Add progress message
-            self.progress_queue.put(("message", f"Starting to cut video: {os.path.basename(self.input_file.get())}"))
-            self.progress_queue.put(("message", f"Timestamps: {', '.join(self.timestamps)}"))
-            if scale_arg:
-                self.progress_queue.put(("message", f"Scale: {scale_arg}"))
-                self.progress_queue.put(("message", f"⚠️ Scaling enabled - this will take longer as video needs to be re-encoded"))
-            else:
-                self.progress_queue.put(("message", f"🚀 Fast mode - copying streams without re-encoding"))
-            if output_dir:
-                self.progress_queue.put(("message", f"Output directory: {output_dir}"))
-            else:
-                self.progress_queue.put(("message", f"Output directory: Current directory"))
-            self.progress_queue.put(("message", "-" * 50))
-            
-            # Cut video with progress callback
-            output_files = self.cut_video_with_progress(
-                cutter,
-                self.timestamps, 
-                self.output_prefix.get(), 
-                scale_arg,
-                output_dir
-            )
-            
-            # Success message with file info
-            self.progress_queue.put(("message", "-" * 50))
-            self.progress_queue.put(("message", f"✓ Successfully created {len(output_files)} video segments:"))
-            
-            total_size = 0
-            for i, filename in enumerate(output_files, 1):
-                try:
-                    file_size = os.path.getsize(filename)
-                    size_mb = file_size / (1024 * 1024)
-                    total_size += file_size
-                    self.progress_queue.put(("message", f"  {i}. {os.path.basename(filename)} ({size_mb:.1f} MB)"))
-                except OSError:
-                    self.progress_queue.put(("message", f"  {i}. {os.path.basename(filename)} (size unknown)"))
-            
-            total_mb = total_size / (1024 * 1024)
-            self.progress_queue.put(("message", f"📊 Total output size: {total_mb:.1f} MB"))
-            self.progress_queue.put(("file_results", output_files))  # Send file list for preview
-            self.progress_queue.put(("complete", "success"))
-                
-        except Exception as e:
-            self.progress_queue.put(("message", f"Error: {str(e)}"))
-            self.progress_queue.put(("complete", "error"))
-    
-    def cut_video_with_progress(self, cutter, timestamps, output_prefix, scale_arg, output_dir):
-        """Cut video with progress feedback."""
-        # Parse and sort timestamps (same as VideoCutter.cut_video)
-        parsed_timestamps = []
-        for ts in timestamps:
-            parsed_timestamps.append(VideoCutter.parse_timestamp(ts))
-        
-        parsed_timestamps.sort()
-        if parsed_timestamps[0] != "00:00:00":
-            parsed_timestamps.insert(0, "00:00:00")
-        
-        output_files = []
-        input_path = Path(cutter.input_video)
-        
-        # Set up output directory
-        if output_dir:
-            output_path = Path(output_dir)
-            output_path.mkdir(parents=True, exist_ok=True)
-            test_dir = output_dir
+        # Get scale argument
+        scale_option = self.scale_combo.currentText()
+        if scale_option == "Custom":
+            scale_arg = self.custom_scale_entry.text()
         else:
-            test_dir = "."
-        
-        # Check write permissions
-        try:
-            test_file = os.path.join(test_dir, "temp_permission_test.tmp")
-            with open(test_file, 'w') as f:
-                f.write("test")
-            os.remove(test_file)
-        except PermissionError:
-            raise PermissionError(f"No write permission in directory '{test_dir}'. Try running as administrator or choosing a different directory.")
-        
-        # Parse scale settings
-        scale_args = []
-        if scale_arg:
-            scale_args = cutter._parse_scale_settings(scale_arg)
-        
-        total_segments = len(parsed_timestamps)
-        
-        # Create segments with progress feedback
-        for i in range(total_segments):
-            start_time = parsed_timestamps[i]
+            scale_arg = scale_option
             
-            # Update progress
-            self.progress_queue.put(("message", f"Processing segment {i+1} of {total_segments}..."))
-            
-            # Determine end time and create filename
-            if i + 1 < len(parsed_timestamps):
-                end_time = parsed_timestamps[i + 1]
-                base_filename = f"{output_prefix}_segment_{i+1}.{input_path.suffix[1:]}"
-                if output_dir:
-                    base_filename = os.path.join(output_dir, base_filename)
-                output_filename = cutter._create_safe_filename(base_filename)
-                
-                if scale_args:
-                    self.progress_queue.put(("message", f"🔄 Scaling segment {i+1} ({start_time} → {end_time}) - Please wait..."))
-                    cmd = [
-                        'ffmpeg',
-                        '-i', cutter.input_video,
-                        '-ss', start_time,
-                        '-to', end_time,
-                        '-avoid_negative_ts', 'make_zero',
-                        '-y',
-                    ] + scale_args + [output_filename]
-                else:
-                    self.progress_queue.put(("message", f"🚀 Fast copying segment {i+1} ({start_time} → {end_time})"))
-                    cmd = [
-                        'ffmpeg',
-                        '-i', cutter.input_video,
-                        '-ss', start_time,
-                        '-to', end_time,
-                        '-c', 'copy',
-                        '-avoid_negative_ts', 'make_zero',
-                        '-y',
-                        output_filename
-                    ]
-            else:
-                # Last segment to end of video
-                base_filename = f"{output_prefix}_segment_{i+1}.{input_path.suffix[1:]}"
-                if output_dir:
-                    base_filename = os.path.join(output_dir, base_filename)
-                output_filename = cutter._create_safe_filename(base_filename)
-                
-                if scale_args:
-                    self.progress_queue.put(("message", f"🔄 Scaling final segment {i+1} ({start_time} → end) - Please wait..."))
-                    cmd = [
-                        'ffmpeg',
-                        '-i', cutter.input_video,
-                        '-ss', start_time,
-                        '-avoid_negative_ts', 'make_zero',
-                        '-y',
-                    ] + scale_args + [output_filename]
-                else:
-                    self.progress_queue.put(("message", f"🚀 Fast copying final segment {i+1} ({start_time} → end)"))
-                    cmd = [
-                        'ffmpeg',
-                        '-i', cutter.input_video,
-                        '-ss', start_time,
-                        '-c', 'copy',
-                        '-avoid_negative_ts', 'make_zero',
-                        '-y',
-                        output_filename
-                    ]
-            
-            # Execute FFmpeg command
-            try:
-                result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-                output_files.append(output_filename)
-                self.progress_queue.put(("message", f"✅ Successfully created: {os.path.basename(output_filename)}"))
-            except subprocess.CalledProcessError as e:
-                error_msg = e.stderr.strip() if e.stderr else str(e)
-                self.progress_queue.put(("message", f"❌ Error creating segment {i+1}: {error_msg}"))
-                
-                if "Permission denied" in error_msg:
-                    self.progress_queue.put(("message", "   → Try running as administrator or choose a different output directory"))
-                elif "No such file or directory" in error_msg:
-                    self.progress_queue.put(("message", "   → Check that the input file path is correct"))
-                elif "Invalid argument" in error_msg:
-                    self.progress_queue.put(("message", "   → Check that the input file is a valid video format"))
-                
-                continue
-            except Exception as e:
-                self.progress_queue.put(("message", f"❌ Unexpected error with segment {i+1}: {str(e)}"))
-                continue
+        # Create output directory if it doesn't exist
+        output_dir = self.dir_entry.text()
+        os.makedirs(output_dir, exist_ok=True)
         
-        return output_files
-    
-    def open_output_folder(self):
-        """Open the output folder in file explorer."""
-        output_dir = self.output_dir.get().strip()
-        if not output_dir:
-            output_dir = os.getcwd()
+        # Create VideoCutter instance
+        cutter = VideoCutter(self.input_file_entry.text())
         
-        try:
-            if os.name == 'nt':  # Windows
-                os.startfile(output_dir)
-            elif os.name == 'posix':  # macOS and Linux
-                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', output_dir])
-        except Exception as e:
-            messagebox.showerror("Error", f"Could not open folder: {e}")
-    
-    def play_selected_video(self):
-        """Play the selected video file."""
-        selection = self.results_tree.selection()
-        if not selection:
-            messagebox.showwarning("No Selection", "Please select a video file to play.")
-            return
+        # Start processing thread
+        self.processing_thread = VideoProcessingThread(
+            cutter,
+            self.timestamps,
+            self.prefix_entry.text(),
+            scale_arg,
+            output_dir
+        )
         
-        item = self.results_tree.item(selection[0])
-        file_path = item['values'][2]  # Full path is in the third column
+        # Connect signals
+        self.processing_thread.progress.connect(self.log_message)
+        self.processing_thread.finished.connect(self.cutting_finished)
+        self.processing_thread.error.connect(self.cutting_error)
         
-        try:
-            if os.name == 'nt':  # Windows
-                os.startfile(file_path)
-            elif os.name == 'posix':  # macOS and Linux
-                subprocess.Popen(['open' if sys.platform == 'darwin' else 'xdg-open', file_path])
-        except Exception as e:
-            messagebox.showerror("Error", f"Could not open video file: {e}")
-    
-    def update_results_preview(self, output_files):
-        """Update the results tab with file information."""
-        # Clear existing items
-        for item in self.results_tree.get_children():
-            self.results_tree.delete(item)
+        # Update UI
+        self.progress_bar.setRange(0, 0)  # Indeterminate progress
+        self.cut_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
+        self.preview_button.setEnabled(False)
         
-        # Add new results
-        for file_path in output_files:
-            try:
-                filename = os.path.basename(file_path)
-                file_size = os.path.getsize(file_path)
-                size_mb = f"{file_size / (1024 * 1024):.1f}"
-                
-                self.results_tree.insert("", "end", values=(filename, size_mb, file_path))
-            except OSError:
-                # File might not exist or be accessible
-                filename = os.path.basename(file_path)
-                self.results_tree.insert("", "end", values=(filename, "Unknown", file_path))
+        # Start thread
+        self.processing_thread.start()
+
+    def cutting_finished(self, output_files: List[str]):
+        """Handle cutting process completion."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.cut_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.preview_button.setEnabled(True)
+        
+        self.log_message("Video cutting completed successfully!")
+        self.update_results_preview(output_files)
         
         # Switch to results tab
-        self.output_notebook.select(1)
-    
-    def stop_cutting(self):
-        """Stop the cutting process."""
-        # Note: This is a simple implementation. In a more advanced version,
-        # you could implement actual process termination
-        self.progress_queue.put(("message", "Stopping..."))
-        self.progress.stop()
-        self.cut_button.config(state="normal")
-        self.stop_button.config(state="disabled")
-    
-    def check_progress_queue(self):
-        """Check for messages from the cutting thread."""
-        try:
-            while True:
-                message_type, content = self.progress_queue.get_nowait()
-                
-                if message_type == "message":
-                    self.log_message(content)
-                elif message_type == "file_results":
-                    self.update_results_preview(content)
-                elif message_type == "complete":
-                    self.progress.stop()
-                    self.cut_button.config(state="normal")
-                    self.stop_button.config(state="disabled")
-                    
-                    if content == "success":
-                        messagebox.showinfo("Success", "Video cutting completed successfully!")
-                    else:
-                        messagebox.showerror("Error", "Video cutting failed. Check the output log for details.")
-                    
-        except queue.Empty:
-            pass
-        
-        # Schedule next check
-        self.root.after(100, self.check_progress_queue)
+        self.output_tabs.setCurrentIndex(1)
 
+    def cutting_error(self, error_message: str):
+        """Handle cutting process error."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.cut_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        self.preview_button.setEnabled(True)
+        
+        QMessageBox.critical(self, "Error", f"An error occurred: {error_message}")
+
+    def stop_cutting(self):
+        """Stop the video cutting process."""
+        if self.processing_thread and self.processing_thread.isRunning():
+            self.processing_thread.stop()
+            self.processing_thread.wait()
+            
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.cut_button.setEnabled(True)
+            self.stop_button.setEnabled(False)
+            self.preview_button.setEnabled(True)
+            
+            self.log_message("Video cutting stopped by user.")
+
+    def open_output_folder(self):
+        """Open the output folder in the system file explorer."""
+        output_dir = self.dir_entry.text()
+        if os.path.exists(output_dir):
+            if sys.platform == 'win32':
+                os.startfile(output_dir)
+            elif sys.platform == 'darwin':  # macOS
+                subprocess.run(['open', output_dir])
+            else:  # Linux
+                subprocess.run(['xdg-open', output_dir])
+        else:
+            QMessageBox.warning(self, "Error", "Output directory does not exist.")
+
+    def play_selected_video(self):
+        """Play the selected video in the results list."""
+        selected_items = self.results_tree.selectedItems()
+        if not selected_items:
+            return
+            
+        video_path = selected_items[0].text(2)  # Location column
+        if os.path.exists(video_path):
+            if sys.platform == 'win32':
+                os.startfile(video_path)
+            elif sys.platform == 'darwin':  # macOS
+                subprocess.run(['open', video_path])
+            else:  # Linux
+                subprocess.run(['xdg-open', video_path])
+        else:
+            QMessageBox.warning(self, "Error", "Selected video file not found.")
+
+    def update_results_preview(self, output_files: List[str]):
+        """Update the results tree with the output files."""
+        self.results_tree.clear()
+        
+        for file_path in output_files:
+            if os.path.exists(file_path):
+                file_name = os.path.basename(file_path)
+                file_size = os.path.getsize(file_path) / (1024 * 1024)  # Size in MB
+                
+                item = QTreeWidgetItem([
+                    file_name,
+                    f"{file_size:.2f} MB",
+                    file_path
+                ])
+                self.results_tree.addTopLevelItem(item)
+        
+        # Resize columns
+        for i in range(3):
+            self.results_tree.resizeColumnToContents(i)
 
 def main():
-    import argparse
-    
-    # Parse command line arguments
-    parser = argparse.ArgumentParser(description="Video Cutter GUI")
-    parser.add_argument('input_file', nargs='?', help='Input video file (for context menu integration)')
-    parser.add_argument('--setup-context-menu', action='store_true', help='Show context menu setup dialog')
-    args = parser.parse_args()
-    
-    # Check if FFmpeg is available at startup
-    try:
-        subprocess.run(['ffmpeg', '-version'], capture_output=True, check=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        # Show error but continue - the GUI will show the error too
-        pass
-    
-    # Handle context menu setup
-    if args.setup_context_menu:
-        try:
-            from context_menu import show_context_menu_dialog
-            show_context_menu_dialog()
-        except ImportError:
-            messagebox.showerror("Error", "Context menu module not found. Make sure context_menu.py is in the same directory.")
-        return
-    
-    # Create and run GUI
-    root = tk.Tk()
-    
-    # Try to set a nice theme if available
-    try:
-        style = ttk.Style()
-        available_themes = style.theme_names()
-        if 'clam' in available_themes:
-            style.theme_use('clam')
-        elif 'vista' in available_themes:
-            style.theme_use('vista')
-    except:
-        pass  # Use default theme
-    
-    app = VideoCutterGUI(root)
-    
-    # If launched with a file (from context menu), set it as input
-    if args.input_file and os.path.exists(args.input_file):
-        app.input_file.set(args.input_file)
-    
-    # Schedule first run check to happen after GUI is shown
-    root.after(100, lambda: check_first_run(root))
-    
-    root.mainloop()
-
-def check_first_run(root):
-    """Check if this is the first run and offer context menu setup."""
-    try:
-        settings_file = Path.home() / '.video_cutter_settings'
-        if not settings_file.exists():
-            # First run
-            if os.name == 'nt':  # Windows only
-                response = messagebox.askyesno(
-                    "First Run Setup",
-                    "Welcome to Video Cutter!\n\n"
-                    "Would you like to add Video Cutter to the right-click context menu for video files?\n\n"
-                    "This will allow you to right-click any video file and select 'Cut with Video Cutter' "
-                    "to open it directly in this application.\n\n"
-                    "You can change this later by running the application with --setup-context-menu",
-                    parent=root
-                )
-                
-                if response:
-                    try:
-                        from context_menu import show_context_menu_dialog
-                        show_context_menu_dialog()
-                    except ImportError:
-                        messagebox.showerror("Error", "Context menu module not found.", parent=root)
-            
-            # Create settings file to mark first run as complete
-            settings_file.write_text("first_run_complete=true")
-    except Exception:
-        # Ignore errors in first run check
-        pass
-
+    app = QApplication(sys.argv)
+    window = VideoCutterGUI()
+    window.show()
+    sys.exit(app.exec())
 
 if __name__ == "__main__":
-    main() 
+    main()
